@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -136,6 +137,27 @@ func main() {
 	}
 	logger.Println("已连接到数据库")
 
+	// 显示数据清除提示并等待用户确认
+	logger.Println("")
+	logger.Println("=== 数据清除提示 ===")
+	logger.Println("为避免数据重复，程序将在导入前清除现有的 Comment、Counter 和 Users 表中的所有数据。")
+	logger.Println("请确认是否继续？(y/n，默认 n)")
+	if !confirmUser() {
+		logger.Println("用户取消导入，程序退出。")
+		os.Exit(0)
+	}
+
+	// 清除现有数据
+	logger.Println("")
+	logger.Println("清除现有数据中...")
+	if err := clearExistingData(db, logger, errLogger); err != nil {
+		errLogger.Println("清除数据失败:", err)
+		logger.Println("ERROR: 清除数据失败，程序退出:", err)
+		os.Exit(1)
+	}
+	logger.Println("数据清除完成")
+	logger.Println("")
+
 	// 读取 JSON 文件
 	f, err := os.Open(*filePath)
 	if err != nil {
@@ -153,11 +175,23 @@ func main() {
 	startAll := time.Now()
 	summary := make(map[string]map[string]int)
 
-	// 处理 Comment 表
+	// 先处理 Users 表（建立 email 到 ID 的映射，供后续 Comment 导入使用）
+	var emailToIDMap map[string]int64
+	if arr, ok := wf.Data["Users"]; ok {
+		logger.Println("开始导入 Users，共计", len(arr))
+		t0 := time.Now()
+		success, fail, m := importUsers(db, arr, logger, errLogger)
+		emailToIDMap = m
+		dt := time.Since(t0)
+		logger.Printf("Users 导入完成: 成功 %d, 失败 %d, 耗时 %s", success, fail, dt)
+		summary["Users"] = map[string]int{"success": success, "fail": fail}
+	}
+
+	// 处理 Comment 表（使用 Users 导入得到的 emailToIDMap）
 	if arr, ok := wf.Data["Comment"]; ok {
 		logger.Println("开始导入 Comment，共计", len(arr))
 		t0 := time.Now()
-		success, fail := importComments(db, arr, logger, errLogger)
+		success, fail := importComments(db, arr, emailToIDMap, logger, errLogger)
 		dt := time.Since(t0)
 		logger.Printf("Comment 导入完成: 成功 %d, 失败 %d, 耗时 %s", success, fail, dt)
 		summary["Comment"] = map[string]int{"success": success, "fail": fail}
@@ -171,16 +205,6 @@ func main() {
 		dt := time.Since(t0)
 		logger.Printf("Counter 导入完成: 成功 %d, 失败 %d, 耗时 %s", success, fail, dt)
 		summary["Counter"] = map[string]int{"success": success, "fail": fail}
-	}
-
-	// 处理 Users 表
-	if arr, ok := wf.Data["Users"]; ok {
-		logger.Println("开始导入 Users，共计", len(arr))
-		t0 := time.Now()
-		success, fail := importUsers(db, arr, logger, errLogger)
-		dt := time.Since(t0)
-		logger.Printf("Users 导入完成: 成功 %d, 失败 %d, 耗时 %s", success, fail, dt)
-		summary["Users"] = map[string]int{"success": success, "fail": fail}
 	}
 
 	totalDuration := time.Since(startAll)
@@ -287,23 +311,27 @@ func parseTime(s interface{}) (time.Time, error) {
 }
 
 // 导入 Comment
-func importComments(db *sql.DB, arr []map[string]interface{}, logger, errLogger *log.Logger) (int, int) {
+func importComments(db *sql.DB, arr []map[string]interface{}, emailToIDMap map[string]int64, logger, errLogger *log.Logger) (int, int) {
 	// 使用事务提高一致性
 	tx, err := db.Begin()
 	if err != nil {
 		errLogger.Println("开始 Comment 事务失败:", err)
 		return 0, len(arr)
 	}
-	stmt, err := tx.Prepare(`INSERT INTO wl_Comment (nick, ip, mail, ua, insertedat, link, comment, url, createdat, updatedat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT INTO wl_Comment (nick, ip, mail, ua, insertedat, link, comment, url, createdat, updatedat, pid, rid, status, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		errLogger.Println("准备 Comment 插入语句失败:", err)
 		tx.Rollback()
 		return 0, len(arr)
 	}
 	defer stmt.Close()
+
+	// 建立 objectId 到自增 ID 的映射
+	objectIdToID := make(map[string]int64)
 	success := 0
 	fail := 0
 	total := len(arr)
+
 	for i, item := range arr {
 		nick := toString(item["nick"])
 		ip := toString(item["ip"])
@@ -316,11 +344,61 @@ func importComments(db *sql.DB, arr []map[string]interface{}, logger, errLogger 
 		createdAt, _ := parseTime(item["createdAt"])
 		updatedAt, _ := parseTime(item["updatedAt"])
 
-		if _, err := stmt.Exec(nick, ip, mail, ua, nullTime(insertedAt), link, comment, url, nullTime(createdAt), nullTime(updatedAt)); err != nil {
+		// 处理 pid 和 rid：从 objectId 映射到自增 ID
+		var pidVal interface{}
+		var ridVal interface{}
+		pidStr := toString(item["pid"])
+		ridStr := toString(item["rid"])
+
+		if pidStr != "" {
+			if id, ok := objectIdToID[pidStr]; ok {
+				pidVal = id
+			} else {
+				// 如果映射不存在，记录警告但继续（暂时设为 nil）
+				errLogger.Printf("Comment 第 %d 条的 pid '%s' 在之前数据中未找到，设为 NULL", i, pidStr)
+				pidVal = nil
+			}
+		} else {
+			pidVal = nil
+		}
+
+		if ridStr != "" {
+			if id, ok := objectIdToID[ridStr]; ok {
+				ridVal = id
+			} else {
+				errLogger.Printf("Comment 第 %d 条的 rid '%s' 在之前数据中未找到，设为 NULL", i, ridStr)
+				ridVal = nil
+			}
+		} else {
+			ridVal = nil
+		}
+
+		status := toString(item["status"])
+		// 通过 mail 字段查找对应的 user_id
+		var userIDVal interface{}
+		if mail != "" {
+			if id, ok := emailToIDMap[mail]; ok {
+				userIDVal = id
+			} else {
+				// 如果 emailToIDMap 中未找到，设为 nil
+				userIDVal = nil
+			}
+		} else {
+			userIDVal = nil
+		}
+
+		// 插入并获取自增 ID
+		result, err := stmt.Exec(nick, ip, mail, ua, nullTime(insertedAt), link, comment, url, nullTime(createdAt), nullTime(updatedAt), pidVal, ridVal, status, userIDVal)
+		if err != nil {
 			errLogger.Printf("插入 Comment 第 %d 条失败: %v; 数据: %v", i, err, item)
 			fail++
 		} else {
 			success++
+			// 获取插入的自增 ID 并建立映射
+			if lastID, err := result.LastInsertId(); err == nil {
+				objectId := toString(item["objectId"])
+				objectIdToID[objectId] = lastID
+			}
 		}
 		// 每 100 条输出一次进度
 		if (i+1)%100 == 0 || i+1 == total {
@@ -387,18 +465,19 @@ func importCounter(db *sql.DB, arr []map[string]interface{}, logger, errLogger *
 	return success, fail
 }
 
-// 导入 Users
-func importUsers(db *sql.DB, arr []map[string]interface{}, logger, errLogger *log.Logger) (int, int) {
+// 导入 Users，返回成功数、失败数和 email->id 的映射
+func importUsers(db *sql.DB, arr []map[string]interface{}, logger, errLogger *log.Logger) (int, int, map[string]int64) {
+	emailToIDMap := make(map[string]int64)
 	tx, err := db.Begin()
 	if err != nil {
 		errLogger.Println("开始 Users 事务失败:", err)
-		return 0, len(arr)
+		return 0, len(arr), emailToIDMap
 	}
 	stmt, err := tx.Prepare(`INSERT INTO wl_Users (display_name, email, password, type, label, url, createdat, updatedat) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		errLogger.Println("准备 Users 插入语句失败:", err)
 		tx.Rollback()
-		return 0, len(arr)
+		return 0, len(arr), emailToIDMap
 	}
 	defer stmt.Close()
 	success := 0
@@ -414,11 +493,16 @@ func importUsers(db *sql.DB, arr []map[string]interface{}, logger, errLogger *lo
 		createdAt, _ := parseTime(item["createdAt"])
 		updatedAt, _ := parseTime(item["updatedAt"])
 
-		if _, err := stmt.Exec(display, email, password, typ, label, url, nullTime(createdAt), nullTime(updatedAt)); err != nil {
+		result, err := stmt.Exec(display, email, password, typ, label, url, nullTime(createdAt), nullTime(updatedAt))
+		if err != nil {
 			errLogger.Printf("插入 Users 第 %d 条失败: %v; 数据: %v", i, err, item)
 			fail++
 		} else {
 			success++
+			// 获取插入的自增 ID 并建立 email->id 映射
+			if lastID, err := result.LastInsertId(); err == nil {
+				emailToIDMap[email] = lastID
+			}
 		}
 		if (i+1)%100 == 0 || i+1 == total {
 			logger.Printf("已处理 Users %d/%d (成功 %d, 失败 %d)", i+1, total, success, fail)
@@ -426,15 +510,47 @@ func importUsers(db *sql.DB, arr []map[string]interface{}, logger, errLogger *lo
 	}
 	if err := tx.Commit(); err != nil {
 		errLogger.Println("提交 Users 事务失败:", err)
-		return success, fail
+		return success, fail, emailToIDMap
 	}
-	return success, fail
+	return success, fail, emailToIDMap
 }
 
-// nullTime 如果 t.IsZero 返回 nil 否则返回 t
+// nullTime 如果 t.IsZero 返回当前时间否则返回 t
 func nullTime(t time.Time) interface{} {
 	if t.IsZero() {
-		return nil
+		return time.Now()
 	}
 	return t
+}
+
+// clearExistingData 清除 Comment、Counter 和 Users 表中的所有数据，避免重复导入
+func clearExistingData(db *sql.DB, logger, errLogger *log.Logger) error {
+	tables := []string{"wl_Comment", "wl_Counter", "wl_Users"}
+	for _, table := range tables {
+		// 使用 TRUNCATE 清除数据（更高效），需要先禁用外键检查
+		if _, err := db.Exec("SET FOREIGN_KEY_CHECKS=0"); err != nil {
+			errLogger.Printf("禁用外键检查失败（表 %s）: %v", table, err)
+			return err
+		}
+		if _, err := db.Exec(fmt.Sprintf("TRUNCATE TABLE %s", table)); err != nil {
+			errLogger.Printf("清除表 %s 失败: %v", table, err)
+			return err
+		}
+		logger.Printf("已清除表 %s", table)
+	}
+	// 重新启用外键检查
+	if _, err := db.Exec("SET FOREIGN_KEY_CHECKS=1"); err != nil {
+		errLogger.Println("重新启用外键检查失败:", err)
+		return err
+	}
+	return nil
+}
+
+// confirmUser 从标准输入读取用户确认（y/n）
+func confirmUser() bool {
+	fmt.Print("请输入 y 确认或按其他键取消: ")
+	reader := bufio.NewReader(os.Stdin)
+	input, _ := reader.ReadString('\n')
+	input = strings.TrimSpace(strings.ToLower(input))
+	return input == "y" || input == "yes"
 }
