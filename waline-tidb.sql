@@ -1,24 +1,27 @@
+CREATE DATABASE `waline`;
+
+USE waline;
+
 CREATE TABLE `wl_Comment` (
   `id` int unsigned NOT NULL AUTO_INCREMENT,
   `user_id` int DEFAULT NULL,
   `comment` text,
-  `insertedat` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `insertedAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   `ip` varchar(100) DEFAULT '',
   `link` varchar(255) DEFAULT NULL,
   `mail` varchar(255) DEFAULT NULL,
   `nick` varchar(255) DEFAULT NULL,
   `pid` int DEFAULT NULL,
   `rid` int DEFAULT NULL,
-  `sticky` tinyint(1) DEFAULT NULL,
+  `sticky` boolean DEFAULT NULL,
   `status` varchar(50) NOT NULL DEFAULT '',
   `like` int DEFAULT NULL,
   `ua` text,
   `url` varchar(255) DEFAULT NULL,
-  `createdat` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  `updatedat` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `createdAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `updatedAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`)
-) CHARSET = utf8mb4;
-
+) CHARSET=utf8mb4;
 
 CREATE TABLE `wl_Counter` (
   `id` int unsigned NOT NULL AUTO_INCREMENT,
@@ -36,8 +39,7 @@ CREATE TABLE `wl_Counter` (
   `createdAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   `updatedAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`)
-) CHARSET = utf8mb4;
-
+) CHARSET=utf8mb4;
 
 CREATE TABLE `wl_Users` (
   `id` int unsigned NOT NULL AUTO_INCREMENT,
@@ -56,7 +58,7 @@ CREATE TABLE `wl_Users` (
   `qq` varchar(255) DEFAULT NULL,
   `oidc` varchar(255) DEFAULT NULL,
   `2fa` varchar(32) DEFAULT NULL,
-  `createdat` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
-  `updatedat` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `createdAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+  `updatedAt` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`)
-) CHARSET = utf8mb4;
+) CHARSET=utf8mb4;
