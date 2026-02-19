@@ -1,21 +1,23 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
+	"net/url"
 
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // NeonAdapter Neon PostgreSQL database adapter implementation
 type NeonAdapter struct {
-	host     string
-	port     string
-	user     string
-	password string
-	database string
-	sslMode  string
+	host           string
+	port           string
+	user           string
+	password       string
+	database       string
+	sslMode        string
 
 	db        *sql.DB
 	logger    *log.Logger
@@ -25,12 +27,12 @@ type NeonAdapter struct {
 // NewNeonAdapter creates a new Neon adapter instance
 func NewNeonAdapter(host, port, user, password, database, sslMode string) *NeonAdapter {
 	return &NeonAdapter{
-		host:     host,
-		port:     port,
-		user:     user,
-		password: password,
-		database: database,
-		sslMode:  sslMode,
+		host:           host,
+		port:           port,
+		user:           user,
+		password:       password,
+		database:       database,
+		sslMode:        sslMode,
 	}
 }
 
@@ -42,21 +44,28 @@ func (a *NeonAdapter) SetLoggers(logger *log.Logger, errLogger *log.Logger) {
 
 // Connect connects to Neon PostgreSQL database
 func (a *NeonAdapter) Connect() error {
-	// For Neon, use standard PostgreSQL connection string format
-	// This avoids URL parsing issues with SCRAM-SHA-256 authentication
-	// Parameters:
-	// - host, port, user, password, dbname: standard postgresql params
-	// - sslmode: SSL mode (require, prefer, etc)
-	// - application_name: helps Neon identify the application
-	// - connect_timeout: prevents hanging on connection attempts
-	// - statement_timeout: prevents long-running queries from blocking
+	// For Neon, use URL format connection string which better handles SCRAM-SHA-256
+	// pgx is a more modern PostgreSQL driver that handles SCRAM-SHA-256 better than lib/pq
+	// URL format: postgresql://user:password@host:port/database?param1=value1&param2=value2
 
-	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=%s application_name=waline_importer connect_timeout=10 statement_timeout=30000",
-		a.host, a.port, a.user, a.password, a.database, a.sslMode)
+	// Construct the connection string in URL format for pgx
+	// pgx expects connect_timeout in seconds as an integer
+	connURL := fmt.Sprintf("postgresql://%s:%s@%s:%s/%s?sslmode=%s&application_name=waline_importer&connect_timeout=50",
+		url.QueryEscape(a.user),
+		url.QueryEscape(a.password),
+		a.host,
+		a.port,
+		a.database,
+		a.sslMode)
+
 
 	var err error
-	a.db, err = sql.Open("postgres", connStr)
+	a.db, err = sql.Open("pgx", connURL)
 	if err != nil {
+		// 记录隐藏密码的连接字符串用于调试
+		sanitized := fmt.Sprintf("postgresql://%s:***@%s:%s/%s?sslmode=%s&application_name=waline_importer",
+			a.user, a.host, a.port, a.database, a.sslMode)
+		a.errLogger.Printf("Neon connection URL (sanitized): %s", sanitized)
 		return err
 	}
 
@@ -66,7 +75,11 @@ func (a *NeonAdapter) Connect() error {
 	a.db.SetMaxIdleConns(10)   // 增加最大闲置连接数
 	a.db.SetConnMaxLifetime(0) // 禁用连接生命周期限制
 
-	if err := a.db.Ping(); err != nil {
+	if err := a.db.PingContext(context.Background()); err != nil {
+		// 记录隐藏密码的连接字符串用于调试
+		sanitized := fmt.Sprintf("postgresql://%s:***@%s:%s/%s?sslmode=%s&application_name=waline_importer",
+			a.user, a.host, a.port, a.database, a.sslMode)
+		a.errLogger.Printf("Neon connection URL (sanitized): %s", sanitized)
 		return err
 	}
 
@@ -219,7 +232,11 @@ func (a *NeonAdapter) ImportComments(data []map[string]interface{}, emailToIDMap
 
 		success++
 
-		if oid, ok := record["_id"].(string); ok {
+		// 建立 objectId → newID 的映射，用于后续 pid/rid 的更新
+		// 支持两种可能的 id 字段名：objectId 或 _id
+		if oid, ok := record["objectId"].(string); ok {
+			objectIDToNewID[oid] = newID
+		} else if oid, ok := record["_id"].(string); ok {
 			objectIDToNewID[oid] = newID
 		}
 
@@ -229,34 +246,48 @@ func (a *NeonAdapter) ImportComments(data []map[string]interface{}, emailToIDMap
 	}
 
 	a.logger.Println("正在更新评论的 pid 和 rid 关系...")
-	// Process pid/rid relationships in batches
+	// 第二轮：根据映射关系更新 pid 和 rid
+	pidUpdateCount := 0
+	ridUpdateCount := 0
 	for i, record := range data {
-		oid := toString(record["_id"])
+		// 支持 objectId 或 _id
+		oid := toString(record["objectId"])
+		if oid == "" {
+			oid = toString(record["_id"])
+		}
 		newID, exists := objectIDToNewID[oid]
 		if !exists {
 			continue
 		}
 
-		if pid := toString(record["pid"]); pid != "" && pid != "0" {
-			if pidNewID, ok := objectIDToNewID[pid]; ok {
+		// 处理 pid：从 objectId 映射到自增 ID
+		pidStr := toString(record["pid"])
+		if pidStr != "" && pidStr != "0" {
+			if pidNewID, ok := objectIDToNewID[pidStr]; ok {
 				_, err := a.db.Exec("UPDATE wl_comment SET pid = $1 WHERE id = $2", pidNewID, newID)
 				if err != nil {
 					a.errLogger.Printf("更新 Comment pid 失败 (id=%d, pid=%d): %v", newID, pidNewID, err)
+				} else {
+					pidUpdateCount++
 				}
 			}
 		}
 
-		if rid := toString(record["rid"]); rid != "" && rid != "0" {
-			if ridNewID, ok := objectIDToNewID[rid]; ok {
+		// 处理 rid：从 objectId 映射到自增 ID
+		ridStr := toString(record["rid"])
+		if ridStr != "" && ridStr != "0" {
+			if ridNewID, ok := objectIDToNewID[ridStr]; ok {
 				_, err := a.db.Exec("UPDATE wl_comment SET rid = $1 WHERE id = $2", ridNewID, newID)
 				if err != nil {
 					a.errLogger.Printf("更新 Comment rid 失败 (id=%d, rid=%d): %v", newID, ridNewID, err)
+				} else {
+					ridUpdateCount++
 				}
 			}
 		}
 
 		if (i+1)%100 == 0 || i == len(data)-1 {
-			a.logger.Printf("已更新 Comment pid/rid %d/%d", i+1, len(data))
+			a.logger.Printf("已更新 Comment pid/rid %d/%d (pid更新:%d, rid更新:%d)", i+1, len(data), pidUpdateCount, ridUpdateCount)
 		}
 	}
 

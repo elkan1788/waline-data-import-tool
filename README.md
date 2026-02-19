@@ -2,6 +2,8 @@
 
 一个强大的 Waline 评论系统数据迁移工具，支持导入到 **TiDB** 和 **Neon（PostgreSQL）** 数据库。使用 Go 语言编写，采用模块化架构，支持跨平台编译。
 
+> 仅支持从 Waline 导出的 JSON 文件导入到 TiDB 或 Neon 数据库。
+
 ## 功能特性
 
 - ✅ **多数据库支持** — 支持 TiDB/MySQL 和 Neon/PostgreSQL
@@ -58,24 +60,24 @@ go build -o waline-data-import-tool.exe main.go adapter.go tidb_adapter.go neon_
 
 ```ini
 [tidb]
-host=127.0.0.1
+host=xxxx.eu-xxxx-1.prod.aws.tidbcloud.com
 port=4000
-user=root
-password=your_password
+user=xxxx.root
+password=<PASSWORD>
 database=waline
-ca=/path/to/ca.pem      
+ca=/etc/ssl/cert.pem    
 ```
 
 #### Neon 配置（`waline-neon.ini`）
 
 ```ini
 [neon]
-host=127.0.0.1
+host=ep-xxxx-dew-xxxx-pooler.c-4.us-east-1.aws.neon.tech
 port=5432
-user=neon_user
-password=your_password
-database=neon_db
-sslmode=require 
+user=neondb_owner
+password=<PASSWORD>
+database=neondb
+sslmode=require
 ```
 
 ### 5. 运行导入
@@ -119,6 +121,8 @@ GOOS=darwin GOARCH=arm64 go build -o waline-data-import-tool-darwin-arm64 main.g
 GOOS=windows GOARCH=amd64 go build -o waline-data-import-tool.exe main.go adapter.go tidb_adapter.go neon_adapter.go
 ```
 
+> 提示：也可以直接在release 面下载编译好的二进制文件。
+
 ## 数据库特性对比
 
 | 特性 | TiDB | Neon |
@@ -133,41 +137,10 @@ GOOS=windows GOARCH=amd64 go build -o waline-data-import-tool.exe main.go adapte
 
 ## 常见问题
 
-### TiDB 相关
-
-**Q: 提示 "Connections using insecure transport are prohibited"**
-
-A: TiDB Server/Serverless 默认强制 TLS。解决方案：
-1. 获取 CA 证书文件（JSON 下载中通常有链接）
-2. 在 `waline-tidb.ini` 中配置 `ca=/path/to/ca.pem`
-3. 重新运行导入
-
-```ini
-[tidb]
-host=xxx.tidbcloud.com
-port=4000
-user=root
-password=xxx
-database=waline
-ca=/Users/username/tidb-ca.pem
-```
 
 **Q: 导入失败，下次运行会重复吗？**
 
 A: 否。每次运行前，程序都会清除三个表，然后导入新数据。不会产生重复。
-
-### Neon 相关
-
-**Q: 连接报错 "certificate verify failed"**
-
-A: 常见原因：
-- `sslmode=require` 但 CA 未正确验证
-- 时间不同步
-
-解决方案：
-1. 确保系统时间准确
-2. 检查 Neon 连接字符串是否正确
-3. 尝试使用 `sslmode=prefer` 测试
 
 **Q: Comment 中 `like` 列报错**
 
@@ -227,6 +200,8 @@ neon_adapter.go      - Neon PostgreSQL 实现
 - **Comments**：477 条，成功率 100%，耗时 ~2m21s（含 pid/rid 映射）
 - **Counter**：577 条，成功率 100%，耗时 ~2m56s
 - **总耗时**：~5m26s
+
+> 提示：大概率是和网络带宽有关，请自行测试。
 
 ## 许可证
 

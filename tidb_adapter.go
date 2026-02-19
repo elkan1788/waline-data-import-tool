@@ -50,10 +50,24 @@ func (a *TiDBAdapter) Connect() error {
 	var err error
 	a.db, err = sql.Open("mysql", dsn)
 	if err != nil {
+		// 记录隐藏密码的连接字符串用于调试
+		sanitized := fmt.Sprintf("%s:******@tcp(%s:%s)/%s?charset=utf8mb4&parseTime=true&loc=Local",
+			a.user, a.host, a.port, a.database)
+		if a.tlsName != "" {
+			sanitized = sanitized + fmt.Sprintf("&tls=%s", a.tlsName)
+		}
+		a.errLogger.Printf("TiDB connection string (sanitized): %s", sanitized)
 		return err
 	}
 
 	if err := a.db.Ping(); err != nil {
+		// 记录隐藏密码的连接字符串用于调试
+		sanitized := fmt.Sprintf("%s:******@tcp(%s:%s)/%s?charset=utf8mb4&parseTime=true&loc=Local",
+			a.user, a.host, a.port, a.database)
+		if a.tlsName != "" {
+			sanitized = sanitized + fmt.Sprintf("&tls=%s", a.tlsName)
+		}
+		a.errLogger.Printf("TiDB connection string (sanitized): %s", sanitized)
 		return err
 	}
 
@@ -185,7 +199,10 @@ func (a *TiDBAdapter) ImportComments(data []map[string]interface{}, emailToIDMap
 		newID, _ := result.LastInsertId()
 		success++
 
-		if oid, ok := record["_id"].(string); ok {
+		// 支持两种可能的 id 字段名：objectId 或 _id
+		if oid, ok := record["objectId"].(string); ok {
+			objectIDToNewID[oid] = newID
+		} else if oid, ok := record["_id"].(string); ok {
 			objectIDToNewID[oid] = newID
 		}
 
@@ -195,27 +212,48 @@ func (a *TiDBAdapter) ImportComments(data []map[string]interface{}, emailToIDMap
 	}
 
 	a.logger.Println("正在更新评论的 pid 和 rid 关系...")
+	// 第二轮：根据映射关系更新 pid 和 rid
+	pidUpdateCount := 0
+	ridUpdateCount := 0
 	for i, record := range data {
-		oid := toString(record["_id"])
+		// 支持 objectId 或 _id
+		oid := toString(record["objectId"])
+		if oid == "" {
+			oid = toString(record["_id"])
+		}
 		newID, exists := objectIDToNewID[oid]
 		if !exists {
 			continue
 		}
 
-		if pid := toString(record["pid"]); pid != "" && pid != "0" {
-			if pidNewID, ok := objectIDToNewID[pid]; ok {
-				tx.Exec("UPDATE wl_Comment SET pid = ? WHERE id = ?", pidNewID, newID)
+		// 处理 pid：从 objectId 映射到自增 ID
+		pidStr := toString(record["pid"])
+		if pidStr != "" && pidStr != "0" {
+			if pidNewID, ok := objectIDToNewID[pidStr]; ok {
+				_, err := tx.Exec("UPDATE wl_Comment SET pid = ? WHERE id = ?", pidNewID, newID)
+				if err != nil {
+					a.errLogger.Printf("更新 Comment pid 失败 (id=%d, pid=%d): %v", newID, pidNewID, err)
+				} else {
+					pidUpdateCount++
+				}
 			}
 		}
 
-		if rid := toString(record["rid"]); rid != "" && rid != "0" {
-			if ridNewID, ok := objectIDToNewID[rid]; ok {
-				tx.Exec("UPDATE wl_Comment SET rid = ? WHERE id = ?", ridNewID, newID)
+		// 处理 rid：从 objectId 映射到自增 ID
+		ridStr := toString(record["rid"])
+		if ridStr != "" && ridStr != "0" {
+			if ridNewID, ok := objectIDToNewID[ridStr]; ok {
+				_, err := tx.Exec("UPDATE wl_Comment SET rid = ? WHERE id = ?", ridNewID, newID)
+				if err != nil {
+					a.errLogger.Printf("更新 Comment rid 失败 (id=%d, rid=%d): %v", newID, ridNewID, err)
+				} else {
+					ridUpdateCount++
+				}
 			}
 		}
 
 		if (i+1)%100 == 0 || i == len(data)-1 {
-			a.logger.Printf("已更新 Comment pid/rid %d/%d", i+1, len(data))
+			a.logger.Printf("已更新 Comment pid/rid %d/%d (pid更新:%d, rid更新:%d)", i+1, len(data), pidUpdateCount, ridUpdateCount)
 		}
 	}
 

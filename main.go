@@ -124,15 +124,15 @@ func main() {
 
 	// 连接到数据库
 	if err := adapter.Connect(); err != nil {
-		errLogger.Println("连接数据库失败:", err)
+		errLogger.Println("连接数据库失败!!!")
+		errLogger.Printf("完整错误: %v\n", err)
+		errLogger.Printf("错误类型: %T\n", err)
 
-		if adapter.GetDatabaseType() == "TiDB" &&
-			(containsIgnoreCase(err.Error(), "insecure transport") || containsIgnoreCase(err.Error(), "connections using insecure transport")) {
-			logger.Println("ERROR: 连接被服务器拒绝（不允许不安全传输）。请在配置文件的 [tidb] 段中配置 `ca` 字段并指向 PEM 格式的 CA 文件，然后重试。")
-			logger.Println("参考文档: https://docs.pingcap.com/tidbcloud/secure-connections-to-serverless-tier-clusters")
-		} else {
-			logger.Printf("ERROR: 数据库连接失败，请检查配置与网络: %v", err)
-		}
+		logger.Println("连接数据库失败，请检查错误日志获取详细信息")
+		logger.Println("请检查以下内容:")
+		logger.Printf("1. 检查 %s 配置文件中的连接参数（host, port, user, database）是否正确", *cfgPath)
+		logger.Println("2. 确保网络连接到数据库（检查防火墙和 VPN）")
+		logger.Println("3. 查看错误日志中的完整连接字符串（密码已隐藏）以诊断问题")
 		os.Exit(1)
 	}
 	defer adapter.Close()
@@ -223,6 +223,8 @@ func main() {
 	for k, v := range summary {
 		logger.Printf("- %s: 成功 %d, 失败 %d", k, v["success"], v["fail"])
 	}
+
+	logger.Printf("耗时: %.2fs", totalDuration.Seconds())
 	logger.Printf("总耗时: %s", totalDuration)
 
 	// 告知日志保存位置
